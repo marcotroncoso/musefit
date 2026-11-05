@@ -1,0 +1,141 @@
+# Two-fold approach of the Sextl e-mail (E(B-V) from a polynomial-free fit, then populations
+# on the dereddened spectra), on the NGC4254 mosaic.
+#
+#  Part A, E(B-V), 4850-6300 A:
+#   clipA  : outlier clipping (pPXF clean) with a multiplicative polynomial of degree 12
+#   kinA   : V, sigma with MDEG 12 + ADEG 1, clipped pixels kept out
+#   dust   : kinematics frozen, no polynomials, age/[Z]/A_V free, 50 wild bootstraps;
+#            only A_V is used later (its bootstrap mean)
+#  Part B, populations, 4850-7000 A, spectra dereddened with that A_V (Calzetti):
+#   clipB  : clipping anew (MDEG 12)
+#   kinB   : V, sigma with MDEG 12 + ADEG 1
+#   pops   : kinematics frozen, reddening fixed (off), MDEG 12, 50 wild bootstraps,
+#            bootstrap mean +- std of every quantity, young (< 100 Myr) / old split
+#
+# Notes:
+#  - "Normalize to the V band": pPXF fits are independent of the normalisation; musefit
+#    normalises each spectrum by its median and SSP weights by the 5070-5950 A band.
+#  - Reddening in musefit is A_V (Calzetti, R_V = 4.05): EBV_STARS = A_V / 4.05.
+#  - Fixing A_V in pPXF is the same as fitting the dereddened spectrum (data and noise
+#    divided by the same curve), so part B uses `reddening: {from: dust, fixed: true}`.
+#  - Bootstraps are the expensive part: 2 x 50 fits per bin.
+
+run:
+  name: NGC4254_sextl
+  output_dir: /nexus/posix0/MIA-astro-env/eschinner/matroncoso/data/sky_test/musefit_tests/outputs
+  ncpu: 16                 # shared machine: check `uptime` first
+  nice: 10
+  threads_per_worker: 1
+  overwrite: true
+
+data:
+  cube: /nexus/posix0/MIA-astro-env/eschinner/matroncoso/data/NGC4254/NGC4254.fits
+  redshift: 0.0080256      # 2406 km/s, as the Tardis v4 run
+  ebv: 0.0387              # Galactic foreground
+  ext_law: odonnell94      # foreground law of the e-mail
+  rv: 3.1
+  # crop: [400, 600, 400, 600]   # x0, x1, y0, y1 -> quick test
+
+lsf: {model: udf10}
+
+binning:
+  method: voronoi
+  snr_window: [5500, 5550]  # rest frame, "S/N = 150 at ~5525 A"
+  target_snr: 150
+  min_snr: 1                # spaxels below this are left out of the Voronoi bins
+  # --- or any other binning map:
+  # method: from_file
+  # path: /nexus/posix0/MIA-astro-env/eschinner/matroncoso/data/NGC4254/NGC4254_binning_map.fits
+
+spectra:
+  lam_range: [4850, 7000]
+  velscale_ratio: 1
+
+masks:
+  emission_halfwidth: 400   # km/s around each line of the setup ('f' and 'm' lines)
+  emission_setup: default   # TardisPipeline emission_lines.setup
+
+libraries:
+  ssp:
+    type: ssp
+    path: /nexus/posix0/MIA-astro-env/eschinner/matroncoso/ifu-pipeline/TardisPipeline/Templates/spectralTemplates/eMILES-Ch-stpops
+    norm_range: [5070, 5950]   # ~V band: light weights are V-band light fractions
+
+steps:
+  # ---------------- Part A: E(B-V) in 4850-6300 A
+  - name: clipA
+    lam_range: [4850, 6300]
+    components:
+      stars: {library: ssp, moments: 2, start: [0, 100]}
+    degree: -1
+    mdegree: 12
+    clean: true                # pPXF iterative 3-sigma clipping of the residuals
+    mask:
+      - emission_lines
+      - {rest: [[5880, 5905]]}             # NaD (ISM absorption) -> add other contaminated features here
+      - {obs: [[5900, 6100], [6900, 6940]]}   # airglow residuals
+
+  - name: kinA
+    lam_range: [4850, 6300]
+    components:
+      stars: {library: ssp, moments: 2, start: clipA}
+    degree: 1
+    mdegree: 12
+    mask: [emission_lines, {rest: [[5880, 5905]]}, {obs: [[5900, 6100], [6900, 6940]]},
+           {goodpix: clipA}]
+
+  - name: dust
+    lam_range: [4850, 6300]
+    components:
+      stars: {library: ssp, moments: 2, fixed: kinA}
+    reddening: {start: 0.3, bounds: [0, 4]}   # A_V
+    degree: -1
+    mdegree: 0
+    mask: [emission_lines, {rest: [[5880, 5905]]}, {obs: [[5900, 6100], [6900, 6940]]},
+           {goodpix: clipA}]
+    mc: 50
+    mc_method: wild
+    mc_report: mean            # A_V = bootstrap mean (REDDENING_MCERR = std)
+
+  # ---------------- Part B: populations in 4850-7000 A on the dereddened spectra
+  - name: clipB
+    components:
+      stars: {library: ssp, moments: 2, start: kinA}
+    reddening: {from: dust, fixed: true}
+    degree: -1
+    mdegree: 12
+    clean: true
+    mask:
+      - emission_lines
+      - {rest: [[5880, 5905]]}
+      - {obs: [[5900, 6100], [6900, 6940]]}
+
+  - name: kinB
+    components:
+      stars: {library: ssp, moments: 2, start: clipB}
+    reddening: {from: dust, fixed: true}
+    degree: 1
+    mdegree: 12
+    mask: [emission_lines, {rest: [[5880, 5905]]}, {obs: [[5900, 6100], [6900, 6940]]},
+           {goodpix: clipB}]
+
+  - name: pops
+    components:
+      stars: {library: ssp, moments: 2, fixed: kinB}
+    reddening: {from: dust, fixed: true}     # "shut down the reddening"
+    degree: -1
+    mdegree: 12
+    regul: 0
+    mask: [emission_lines, {rest: [[5880, 5905]]}, {obs: [[5900, 6100], [6900, 6940]]},
+           {goodpix: clipB}]
+    mc: 50
+    mc_method: wild
+    mc_report: mean            # every quantity = bootstrap mean, *_MCERR = std
+    pops: {age_split: 0.1}     # Gyr: *_YOUNG (< 100 Myr) and *_OLD, LFRAC_*, MFRAC_*
+
+export:
+  gist:
+    prefix: NGC4254_sextl
+    kin: kinB
+    sfh: pops
+    reddening: dust

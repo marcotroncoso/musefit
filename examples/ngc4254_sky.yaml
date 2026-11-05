@@ -1,0 +1,100 @@
+# NGC4254 P01, exposure 0001 reduced WITHOUT sky subtraction (skymethod=none).
+# pPXF chooses, for every Voronoi bin, the ONE sky spectrum (out of 25 MUSE
+# SKY_SPECTRUM calibration files) that best fits the data, then the chain
+# re-fits the kinematics, the gas and the populations.
+# Relative paths are relative to this file.
+
+run:
+  name: ngc4254_P01_0001_sky
+  output_dir: ../runs
+  ncpu: 16                    # check `uptime` first: shared machine
+  nice: 10
+  threads_per_worker: 1
+  overwrite: true
+
+data:
+  cube: ../../data/NGC4254/P01/Object/DATACUBE_FINAL_2018-04-16T02:49:03_0001.fits
+  redshift: 0.007965          # 2387.79 km/s
+  ebv: 0.033                  # Galactic, removed before fitting (CCM89)
+  crop: [80, 230, 80, 230]    # x0, x1, y0, y1 (remove for the full field)
+
+lsf: {model: udf10}
+
+binning:
+  method: voronoi
+  snr_window: [5300, 5500]    # rest frame
+  target_snr: 40
+  min_snr: 3
+  # S/N is computed after removing this sky (cube units per spaxel), otherwise the
+  # sky would inflate the S/N of a non-sky-subtracted cube
+  sky_for_snr: ../../data/NGC4254/P01/Sky/SKY_SPECTRUM_2018-04-16T02:49:03_0001.fits
+
+spectra:
+  lam_range: [4750, 8900]     # rest frame; a long range constrains the sky better
+  velscale_ratio: 1
+
+masks:
+  emission_halfwidth: 400     # km/s
+
+libraries:
+  stars:
+    type: ssp
+    path: ../../ifu-pipeline/TardisPipeline/Templates/spectralTemplates/eMILES-noyoung
+  stars_sfh:
+    type: ssp
+    path: ../../ifu-pipeline/TardisPipeline/Templates/spectralTemplates/eMILES-Ch-stpops
+  gas:
+    type: gas
+    setup: default            # = TardisPipeline emission_lines.setup
+  skies:
+    type: sky
+    files:
+      - ../../data/NGC4254/P01/Sky/SKY_SPECTRUM_*.fits
+      - ../../data/NGC3351/OB*/Sky/SKY_SPECTRUM_*.fits
+
+steps:
+  # 1) stellar kinematics + choose ONE sky per bin. No additive polynomial: it
+  #    is degenerate with the smooth sky continuum.
+  - name: kin
+    components:
+      stars: {library: stars, moments: 2}
+    sky: {library: skies, mode: single, selection: fast}
+    degree: -1
+    mdegree: 8
+    mask: [emission_lines, telluric]
+
+  # 2) same, but let ALL candidate skies combine (compare with step 1)
+  - name: kin_comb
+    components:
+      stars: {library: stars, moments: 2, start: kin}
+    sky: {library: skies, mode: combination}
+    degree: -1
+    mdegree: 8
+    mask: [emission_lines, telluric]
+
+  # 3) gas with the stellar kinematics fixed and the sky chosen in step 1 (scale free)
+  - name: gas
+    components:
+      stars: {library: stars, fixed: kin}
+      gas: {library: gas, moments: 2}
+    sky: {from: kin}
+    lam_range: [4800, 6800]
+    degree: -1
+    mdegree: 8
+    mask: [telluric]
+
+  # 4) populations: sky and gas taken from previous steps
+  - name: sfh
+    components:
+      stars: {library: stars_sfh, fixed: kin}
+      gas: {library: gas, fixed: gas}
+    sky: {from: kin}
+    lam_range: [4800, 6800]
+    degree: -1
+    mdegree: 8
+    regul: 0
+
+export:
+  gist: {prefix: NGC4254_P01_0001, kin: kin, emlines: gas, sfh: sfh}
+  cubes:
+    - {step: kin, kinds: [sky, skysub, residual]}

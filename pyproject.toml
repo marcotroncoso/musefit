@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "musefit"
+version = "0.1.0"
+description = "Flexible, step-chained pPXF analysis of MUSE cubes (stars, gas, SFH, sky templates)"
+requires-python = ">=3.10"
+dependencies = ["numpy", "scipy", "astropy", "matplotlib", "ppxf>=9", "vorbin", "pyyaml", "tqdm", "threadpoolctl"]
+
+[project.scripts]
+musefit = "musefit.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["musefit*"]
+
+[tool.setuptools.package-data]
+musefit = ["data/*"]

@@ -1,0 +1,105 @@
+# Stellar populations + reddening on a SKY-SUBTRACTED cube, following the 3-step recipe:
+#
+#   1) free   : kinematics + SSP weights + multiplicative polynomial free (NO additive),
+#               emission lines masked, fit up to 7000 A
+#   2) dust   : kinematics AND template mix frozen to step 1; only the stellar A_V
+#               (and an overall scale) is fitted, without polynomial
+#   3) final  : A_V fixed to step 2, kinematics still fixed to step 1, SSP weights refitted
+#   4) gas    : emission lines (NOT masked) with the stellar kinematics fixed to step 1,
+#               SSP weights free + multiplicative polynomial (as TardisPipeline)
+#
+# export.gist writes gist/<prefix>_MAPS.fits with the TardisPipeline extensions
+# (V_STARS..., <LINE>_FLUX/VEL/SIGMA/SIGMA_CORR, STELLAR_MASS_DENSITY, AGE/Z_LW/MW, EBV_STARS).
+#
+# Reddening is A_V (Calzetti 2000, R_V = 4.05): E(B-V)_stars = A_V / 4.05.
+# Relative paths are relative to this file.
+
+run:
+  name: NGC4254_musefit_frozen
+  output_dir: /nexus/posix0/MIA-astro-env/eschinner/matroncoso/data/sky_test/musefit_tests/outputs
+  ncpu: 16                 # shared machine: check `uptime` first
+  nice: 10
+  threads_per_worker: 1
+  overwrite: true
+
+data:
+  cube: ../../data/NGC4254/P01/Object/DATACUBE_FINAL_prealign_2018-04-16T02:49:03_0001.fits
+  redshift: 0.007965
+  ebv: 0.033               # Galactic foreground E(B-V), removed before fitting (CCM89)
+  # crop: [80, 230, 80, 230]   # x0, x1, y0, y1 -> quick test
+
+lsf: {model: udf10}
+
+binning:
+  method: voronoi
+  snr_window: [5300, 5500]
+  target_snr: 50
+  min_snr: 3
+  # --- or the old TardisPipeline bins:
+  # method: from_file
+  # path: ../../data/NGC4254/NGC4254_binning_map.fits
+  # match: auto
+
+spectra:
+  lam_range: [4800, 7000]   # rest frame, nothing redder than 7000 A
+  velscale_ratio: 1
+
+masks:
+  emission_halfwidth: 400
+  emission_setup: default
+
+libraries:
+  ssp:
+    type: ssp
+    path: ../../ifu-pipeline/TardisPipeline/Templates/spectralTemplates/eMILES-Ch-stpops
+    norm_range: [5070, 5950]
+  gas:
+    type: gas
+    setup: default            # = TardisPipeline emission_lines.setup (or the path to yours)
+
+steps:
+  # 1) everything free, multiplicative polynomial only
+  - name: free
+    components:
+      stars: {library: ssp, moments: 2, start: [0, 100]}
+    degree: -1
+    mdegree: 8
+    mask: [emission_lines, sky_lines]
+
+  # 2) kinematics and template mix frozen -> only A_V (+ scale)
+  - name: dust
+    components:
+      stars: {library: ssp, moments: 2, fixed: free, weights: free}
+    reddening: {start: 0.3, bounds: [0, 4]}    # stellar A_V [mag]
+    degree: -1
+    mdegree: 0
+    mask: [emission_lines, sky_lines]
+
+  # 3) A_V fixed, kinematics fixed, templates refitted
+  - name: final
+    components:
+      stars: {library: ssp, moments: 2, fixed: free}
+    reddening: {from: dust, fixed: true}
+    degree: -1
+    mdegree: 0
+    regul: 0                 # e.g. 100 for smooth SFHs
+    mc: 0                    # e.g. 20 for Monte Carlo errors
+    mask: [emission_lines, sky_lines]
+
+  # 4) emission lines, after all the stellar steps
+  - name: gas
+    components:
+      stars: {library: ssp, moments: 2, fixed: free}
+      gas:   {library: gas, moments: 2, start: [0, 50]}   # groups/ties from the setup file
+    degree: -1
+    mdegree: 8
+    mask: [sky_lines]          # emission lines are fitted here, not masked
+    mc: 0                      # e.g. 20 for Monte Carlo errors
+
+export:
+  gist:
+    prefix: NGC4254_P01_0001
+    kin: free                  # stellar kinematics -> V_STARS, SIGMA_STARS
+    emlines: gas               # lines -> <LINE>_FLUX, _VEL, _SIGMA, ..., CHI2_TOT
+    sfh: final                 # populations -> STELLAR_MASS_DENSITY, AGE_*, Z_*, CHI2_SSP
+    reddening: dust            # EBV_STARS = A_V / 4.05

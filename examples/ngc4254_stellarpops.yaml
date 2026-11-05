@@ -1,0 +1,84 @@
+# Stellar kinematics + populations + reddening on a SKY-SUBTRACTED cube (no sky templates).
+#
+#   1) free   : kinematics and SSP weights free, shape fixed by a multiplicative polynomial
+#   2) dust   : kinematics fixed to step 1; fit the stellar reddening A_V (no polynomial,
+#               because a multiplicative polynomial is degenerate with dust)
+#   3) final  : reddening fixed to the step-2 value; kinematics and SSP weights refitted
+#
+# Relative paths are relative to this file. Change data.cube to your cube.
+
+run:
+  name: NGC4254_musefit_v1
+  output_dir: /nexus/posix0/MIA-astro-env/eschinner/matroncoso/data/sky_test/musefit_tests/outputs
+  ncpu: 16                 # shared machine: check `uptime` first
+  nice: 10
+  threads_per_worker: 1
+  overwrite: true
+
+data:
+  # pipeline sky-subtracted exposure (skymethod=model)
+  cube: ../../data/NGC4254/P01/Object/DATACUBE_FINAL_prealign_2018-04-16T02:49:03_0001.fits
+  redshift: 0.007965       # 2387.79 km/s
+  ebv: 0.033               # Galactic E(B-V), removed before fitting (CCM89)
+  # crop: [80, 230, 80, 230]   # x0, x1, y0, y1 -> uncomment for a quick test
+
+lsf: {model: udf10}
+
+binning:
+  method: voronoi
+  snr_window: [5300, 5500]  # rest frame
+  target_snr: 50
+  min_snr: 3
+  # --- or reuse an old binning (TardisPipeline / GIST / musefit) instead of Voronoi:
+  # method: from_file
+  # path: ../../data/NGC4254/NGC4254_binning_map.fits   # or .../NGC4254_v4/NGC4254_table.fits,
+  #                                                     # or runs/<old run>/bins.fits
+  # match: auto          # pixel (same grid) | wcs (e.g. mosaic map on one exposure) | auto
+  # shift: [0, 0]        # optional [dx, dy] in map pixels, if the WCS are slightly off
+  # apply_min_snr: false # true also drops spaxels below min_snr
+
+spectra:
+  lam_range: [4800, 7000]   # rest frame (same as your TardisPipeline LMIN/LMAX)
+  velscale_ratio: 1
+
+masks:
+  emission_halfwidth: 400   # km/s around each gas line of emission_setup
+  emission_setup: default   # TardisPipeline emission_lines.setup (incl. NaD and sky lines)
+
+libraries:
+  ssp:
+    type: ssp
+    path: ../../ifu-pipeline/TardisPipeline/Templates/spectralTemplates/eMILES-Ch-stpops
+    norm_range: [5070, 5950]   # weights = light fractions in this band
+
+steps:
+  # 1) everything free
+  - name: free
+    components:
+      stars: {library: ssp, moments: 2, start: [0, 100]}
+    degree: -1
+    mdegree: 8
+    mask: [emission_lines, sky_lines]
+
+  # 2) reddening: same kinematics, dust instead of the polynomial
+  - name: dust
+    components:
+      stars: {library: ssp, moments: 2, fixed: free}
+    reddening: {start: 0.3, bounds: [0, 4]}    # stellar A_V [mag]
+    degree: -1
+    mdegree: 0
+    mask: [emission_lines, sky_lines]
+
+  # 3) reddening fixed, kinematics + populations refitted
+  - name: final
+    components:
+      stars: {library: ssp, moments: 2, start: free}
+    reddening: {from: dust, fixed: true}
+    degree: -1
+    mdegree: 0
+    regul: 0                 # e.g. 100 for smooth SFHs
+    mc: 0                    # e.g. 20 for Monte Carlo errors (x20 run time)
+    mask: [emission_lines, sky_lines]
+
+export:
+  gist: {prefix: NGC4254_P01_0001, kin: final, sfh: final}

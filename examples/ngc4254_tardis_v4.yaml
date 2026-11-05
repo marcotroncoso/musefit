@@ -1,0 +1,111 @@
+# PHANGS-MUSE DAP / TardisPipeline (Emsellem+2022, Fig. 10), reproducing the NGC4254_v4 run
+# (data/NGC4254/NGC4254_v4/Config and the header of NGC4254_MAPS.fits):
+#
+#   binning  : the v4 binning map (BINNING = 2), S/N in 5300-5500 A
+#   kin      : eMILES-noyoung, V sigma h3 h4, ADEG 12, MDEG 0, lines masked, 60 MC
+#   dust     : eMILES-Ch-stpops, kinematics fixed, Calzetti reddening, no polynomials
+#   sfh      : reddening fixed, MDEG_SFH 12, ADEG -1, kinematics fixed, 60 MC (Gaussian noise)
+#   lines    : PER SPAXEL (EMS_LINES = 2), eMILES-noyoung + Gaussian lines in 3 kinematic
+#              groups (Balmer / low / high ionisation, from the setup file), stellar
+#              kinematics fixed to the spaxel's bin, MDEG 8, ADEG -1
+#
+# Output: gist/NGC4254_MAPS.fits with the same extensions as the v4 NGC4254_MAPS.fits.
+# Reddening in musefit is A_V; EBV_STARS = A_V / 4.05 (old pPXF in Tardis fitted E(B-V)).
+
+run:
+  name: NGC4254_tardis_v4
+  output_dir: /nexus/posix0/MIA-astro-env/eschinner/matroncoso/data/sky_test/musefit_tests/outputs
+  ncpu: 16                 # shared machine: check `uptime` first
+  nice: 10
+  threads_per_worker: 1
+  overwrite: true
+  spaxel_chunk: 20000      # spaxels read at once in the per-spaxel line step
+
+data:
+  cube: /nexus/posix0/MIA-astro-env/eschinner/matroncoso/data/NGC4254/NGC4254.fits   # v4 input
+  redshift: 0.0080256      # VSYS = 2406 km/s (v4 header), z = v/c as in Tardis
+  ebv: 0.0387              # GALEBV of the v4 run
+  ext_law: ccm89           # Tardis readData/MUSE_WFM.py: extinction.ccm89, R_V = 3.1
+  rv: 3.1
+  min_valid_frac: 0.8      # Tardis drops spaxels with < 80% good pixels
+  # crop: [400, 600, 400, 600]   # x0, x1, y0, y1 -> quick test
+
+lsf: {model: udf10}        # Tardis MUSE_WFM default
+
+binning:
+  method: from_file
+  path: /nexus/posix0/MIA-astro-env/eschinner/matroncoso/data/NGC4254/NGC4254_binning_map.fits
+  match: auto
+  snr_window: [5300, 5500]
+  min_snr: 0
+
+spectra:
+  lam_range: [4850, 7000]  # LMIN / LMAX
+  velscale_ratio: 1
+
+masks:
+  emission_halfwidth: 400  # km/s, Tardis masking width
+  emission_setup: /nexus/posix0/MIA-astro-env/eschinner/matroncoso/data/NGC4254/NGC4254_v4/emission_lines.setup
+  sky_lines: /nexus/posix0/MIA-astro-env/eschinner/matroncoso/musefit/musefit/data/sky_lines_ranges_tardis.setup
+
+libraries:
+  kin:                     # SSP_LIB = SSP_LIB_EMS = eMILES-noyoung (32 templates)
+    type: ssp
+    path: /nexus/posix0/MIA-astro-env/eschinner/matroncoso/ifu-pipeline/TardisPipeline/Templates/spectralTemplates/eMILES-noyoung
+  ssp:                     # SSP_LIB_SFH = eMILES-Ch-stpops (78 templates)
+    type: ssp
+    path: /nexus/posix0/MIA-astro-env/eschinner/matroncoso/ifu-pipeline/TardisPipeline/Templates/spectralTemplates/eMILES-Ch-stpops
+    norm_range: [5070, 5950]
+  gas:
+    type: gas
+    setup: /nexus/posix0/MIA-astro-env/eschinner/matroncoso/data/NGC4254/NGC4254_v4/emission_lines.setup
+
+steps:
+  # stellar kinematics
+  - name: kin
+    components:
+      stars: {library: kin, moments: 4, start: [0, 100]}
+    degree: 12
+    mdegree: 0
+    mask: [emission_lines]           # ST_KIN: 'f' and 'm' lines (incl. sky lines)
+    mc: 60
+    mc_method: gaussian
+
+  # extinction: 1st SFH fit, Calzetti law, no polynomials
+  - name: dust
+    components:
+      stars: {library: ssp, moments: 4, fixed: kin}
+    reddening: {start: 0.405, bounds: [0, 4]}   # A_V; Tardis starts at E(B-V) = 0.1
+    degree: -1
+    mdegree: 0
+    mask: [emission_lines, sky_lines]   # SFH mask: lines + sky_lines_ranges.setup
+
+  # stellar populations: reddening fixed (= dereddened spectrum), multiplicative polynomial
+  - name: sfh
+    components:
+      stars: {library: ssp, moments: 4, fixed: kin}
+    reddening: {from: dust, fixed: true}
+    degree: -1                       # ADEG_SFH
+    mdegree: 12                      # MDEG_SFH
+    regul: 0
+    mask: [emission_lines, sky_lines]
+    mc: 60                           # MC_PPXF_SFH
+    mc_method: gaussian
+
+  # emission lines, per spaxel, stellar kinematics of the spaxel's bin
+  - name: lines
+    per_spaxel: true
+    components:
+      stars: {library: kin, moments: 4, fixed: kin}
+      gas:   {library: gas, moments: 2, start: [0, 50]}
+    degree: -1
+    mdegree: 8                       # MDEG_EMS default
+    mask: [masked_lines]             # EMSLINES: only the 'm' lines of the setup
+
+export:
+  gist:
+    prefix: NGC4254
+    kin: kin                         # V/SIGMA/H3/H4_STARS (ERR_ = MC, FORM_ERR_ = formal)
+    emlines: lines                   # <LINE>_FLUX/VEL/SIGMA/SIGMA_CORR per spaxel, CHI2_TOT
+    sfh: sfh                         # STELLAR_MASS_DENSITY, AGE/Z_MW/LW (+ _ERR), CHI2_SSP
+    reddening: dust                  # EBV_STARS
