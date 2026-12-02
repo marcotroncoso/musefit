@@ -31,7 +31,8 @@ DEFAULTS = {
 
 PATH_KEYS = {("data", "cube"), ("data", "spaxel_mask"), ("binning", "path"),
              ("binning", "sky_for_snr"), ("run", "output_dir"), ("lsf", "path")}
-LIB_PATH_KEYS = ("path", "setup", "files", "reference", "fwhm_file", "masses_file")
+LIB_PATH_KEYS = ("path", "setup", "files", "reference", "fwhm_file", "masses_file",
+                 "exposures", "model_dir", "cache_dir")
 
 
 def _merge(base, new):
@@ -45,7 +46,7 @@ def _merge(base, new):
 
 
 def _resolve(p, root):
-    if p is None or not isinstance(p, str) or p == "default":
+    if p is None or not isinstance(p, str) or p in ("default", "cube"):
         return p
     p = Path(p).expanduser()
     return str(p if p.is_absolute() else (root / p))

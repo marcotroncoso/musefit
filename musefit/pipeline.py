@@ -62,6 +62,8 @@ def prepare(cfg):
     for p in plans:
         if p.type == "ppxf":
             p.link(by_name)
+            if p.sky_mode == "assigned":
+                p.assign_bins(cube, bins)
     return dict(cube=cube, lsf=lsf, bins=bins, spectra=spectra, grid=grid, libs=libs, plans=plans)
 
 

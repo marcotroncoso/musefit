@@ -19,6 +19,7 @@ def fit_bin(j):
     gal, noise, valid = sp.galaxy[:, j], sp.noise[:, j], sp.valid[:, j]
     prev = {}
     for plan in plans:
+        plan.bin_now = j          # sky mode 'assigned' looks up the sky of this bin
         try:
             if plan.type == "linestrengths":
                 prev[plan.name] = run_linestrengths(plan, gal, noise, prev, rng)

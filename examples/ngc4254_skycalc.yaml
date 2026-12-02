@@ -1,0 +1,104 @@
+# NGC4254 P01, exposure 0001 reduced WITHOUT sky subtraction, with the ESO SkyCalc sky model
+# (Cerro Paranal model, Noll+2012) as sky template instead of the pipeline SKY_SPECTRUM.
+#
+# 1) Make the models once, in an env that has skycalc_ipy (e.g. musedr; needs internet):
+#
+#   conda/my_envs/musedr/bin/python musefit/musefit/skycalc_models.py \
+#       --out data/sky_test/ESO_sky_models/models/NGC4254 \
+#       --cache data/sky_test/ESO_sky_models/skycalc_cache \
+#       --grid msolflux=80,130,200 \
+#       data/NGC4254/P01/Object/DATACUBE_FINAL_2018-04-16T02:49:03_000[13].fits
+#
+#    Each exposure header gives RA/Dec/time/IWV, the ESO almanac the airmass, moon and solar
+#    flux; --grid adds variations. If the models are missing, musefit prints this command.
+# 2) musefit run examples/ngc4254_skycalc.yaml
+#
+# Notes from the first test on this cube (40x40 spaxel crop, 59 bins):
+#  - Over 4750-7000 A the model sky fits almost as well as the pipeline SKY_SPECTRUM
+#    (median chi2 5.2-5.8 vs 4.5) and gives the same stellar V and sigma (within ~2 km/s);
+#    'single' picks the right exposure (0001) and lsf_scale ~0.9 in almost every bin.
+#  - Beyond ~7200 A the OH lines leave large residuals (much worse than with the pipeline
+#    sky) and bias sigma low: keep lam_range below ~7000 A or mask the OH bands.
+#  - This is AO data: the Raman-scattered laser lines (6484.5, 6827.6 A) and the laser wing red
+#    of the notch filter (~5950-6050 A) are not in the model, so they are masked below.
+# Relative paths are relative to this file.
+
+run:
+  name: ngc4254_P01_0001_skycalc
+  output_dir: ../runs
+  ncpu: 16                    # check `uptime` first: shared machine
+  nice: 10
+  threads_per_worker: 1
+  overwrite: true
+
+data:
+  cube: ../../data/NGC4254/P01/Object/DATACUBE_FINAL_2018-04-16T02:49:03_0001.fits
+  redshift: 0.007965
+  ebv: 0.033
+  crop: [80, 230, 80, 230]    # x0, x1, y0, y1 (remove for the full field)
+
+lsf: {model: udf10}
+
+binning:
+  method: voronoi
+  snr_window: [5300, 5500]
+  target_snr: 40
+  min_snr: 3
+  sky_for_snr: ../../data/NGC4254/P01/Sky/SKY_SPECTRUM_2018-04-16T02:49:03_0001.fits
+
+spectra:
+  lam_range: [4750, 7000]     # rest frame; see the notes above for redder ranges
+  velscale_ratio: 1
+
+masks:
+  emission_halfwidth: 400
+
+libraries:
+  stars:
+    type: ssp
+    path: ../../ifu-pipeline/TardisPipeline/Templates/spectralTemplates/eMILES-noyoung
+  gas:
+    type: gas
+    setup: default
+  skymodel:
+    type: skycalc
+    exposures: [cube, ../../data/NGC4254/P01/Object/DATACUBE_FINAL_2018-04-16T02:49:03_0003.fits]
+    model_dir: ../../data/sky_test/ESO_sky_models/models/NGC4254
+    grid: {msolflux: [80, 130, 200]}      # must match the --grid used to make the models
+    lsf_scale: [0.85, 0.9, 0.95, 1.0]     # candidates: the fit also picks the line width
+    ao_raman: true                        # components mode: laser Raman lines as free templates
+    # undo_extinction: true / undo_telluric: true (defaults), smooth_continuum: 100 (off)
+    # files: [../../data/sky_test/ESO_sky_models/models/NGC3351/*.fits]   # or explicit files
+
+steps:
+  # 1) stellar kinematics + ONE model sky per bin (exposure x solar flux x LSF width)
+  - name: kin
+    components:
+      stars: {library: stars, moments: 2}
+    sky: {library: skymodel, mode: single}
+    degree: -1
+    mdegree: 8
+    mask: [emission_lines, telluric, {obs: [[5950, 6050], [6478, 6491], [6820, 6835]]}]
+
+  # 2) the chosen model split into continuum + airglow-line bands, each scaled freely
+  - name: kin_comp
+    components:
+      stars: {library: stars, moments: 2, start: kin}
+    sky: {library: skymodel, mode: components, reference_from: kin}
+    degree: -1
+    mdegree: 8
+    mask: [emission_lines, telluric, {obs: [[5950, 6050], [6478, 6491], [6820, 6835]]}]
+
+  # 3) gas with the stellar kinematics and the sky of step 2 (scale free)
+  - name: gas
+    components:
+      stars: {library: stars, fixed: kin_comp}
+      gas: {library: gas, moments: 2}
+    sky: {from: kin_comp}
+    degree: -1
+    mdegree: 8
+    mask: [telluric, {obs: [[5950, 6050], [6478, 6491], [6820, 6835]]}]
+
+export:
+  cubes:
+    - {step: kin_comp, kinds: [sky, skysub, residual]}

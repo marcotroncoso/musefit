@@ -7,7 +7,8 @@ lam_range       REST-frame [lo, hi] A for this step (default: full spectra range
 mask            list: sky_lines | telluric | emission_lines | {rest: [[lo,hi]]} | {obs: [[lo,hi]]}
 components      ordered mapping  name -> component config (see below). Stellar
                 components should come first when ``regul`` is used.
-sky             null | {library, mode: single|combination|components|pca, ...}
+sky             null | {library, mode: single|combination|assigned|components|pca, ...}
+                (assigned: {map: <SKY_CODE/SKY_FILES fits>, bin_rule: lowest|majority})
                 | {from: <step>, fixed: false|true}
 degree, mdegree additive / multiplicative Legendre degrees (default 4 / 0)
 regul           regularisation (uses the (n_ages, n_metals) grid of the first component)
@@ -164,10 +165,14 @@ class StepPlan:
         self.sky_mode = "from" if "from" in s else (s.get("mode", "combination") if s.get("library") else None)
         self.sky_cfg = s
         self.sky_labels, self.sky_matrix, self.sky_matrix_lin = [], None, None
-        if self.sky_mode in ("single", "combination", "pca", "components"):
+        self.bin_sky, self.bin_now = None, None      # 'assigned': candidate of each bin
+        if self.sky_mode == "assigned" and self.per_spaxel:
+            raise ValueError(f"step '{self.name}': sky mode 'assigned' works on bins only; "
+                             f"use sky: {{from: <bin step>}} in per-spaxel steps")
+        if self.sky_mode in ("single", "combination", "assigned", "pca", "components"):
             lib = libs[s["library"]]
             self.sky_lib = lib
-            if self.sky_mode in ("single", "combination"):
+            if self.sky_mode in ("single", "combination", "assigned"):
                 self.sky_matrix, self.sky_matrix_lin, self.sky_labels = lib.spectra(self.resample)
             elif self.sky_mode == "pca":
                 self.sky_matrix, self.sky_matrix_lin, self.sky_labels = lib.pca(
@@ -181,6 +186,59 @@ class StepPlan:
         log.info(f"Step '{self.name}': {self.templates.shape[1]} templates, "
                  f"{len(self.comps)} components {[c['label'] for c in self.comps]}, "
                  f"sky={self.sky_mode}, pixels {self.good.sum()}/{self.good.size}")
+
+    def assign_bins(self, cube, bins):
+        """Sky mode 'assigned': the ONE sky of each bin comes from a map, not from a fit.
+
+        ``sky.map`` is a FITS file on the full cube grid with an integer image ``SKY_CODE``
+        (-1 = none) and a table ``SKY_FILES`` (CODE, FILE). Each FILE must be one of the
+        library's candidates (same path, or a unique file name). A bin takes the sky of
+        ``sky.bin_rule``: ``lowest`` (default: the lowest code among its spaxels) or
+        ``majority`` (the code of most of its spaxels).
+        """
+        from pathlib import Path
+        from astropy.io import fits
+        s = self.sky_cfg
+        with fits.open(s["map"]) as h:
+            code = np.asarray(h["SKY_CODE"].data)
+            tab = h["SKY_FILES"].data
+            codes, files = np.asarray(tab["CODE"], int), [str(f).strip() for f in tab["FILE"]]
+        if code.shape != tuple(cube.full_shape):
+            raise ValueError(f"step '{self.name}': sky map {code.shape} != cube {cube.full_shape}")
+        code = code[cube.yslice, cube.xslice].ravel().astype(int)
+        lib_files = [str(Path(f).resolve()) for f in self.sky_lib.files]
+        lib_names = [Path(f).name for f in lib_files]
+        to_cand = {}
+        for c, f in zip(codes, files):
+            p = str(Path(f).resolve())
+            if p in lib_files:
+                to_cand[c] = lib_files.index(p)
+            elif lib_names.count(Path(f).name) == 1:
+                to_cand[c] = lib_names.index(Path(f).name)
+            else:
+                raise ValueError(f"step '{self.name}': sky {f} (code {c}) is not (uniquely) in "
+                                 f"library '{s['library']}'")
+        bid = bins["bin_id"]
+        nb = int(bins["nbins"])
+        sel = (bid >= 0) & (code >= 0)
+        rule = s.get("bin_rule", "lowest")
+        if rule == "lowest":
+            best = np.full(nb, np.iinfo(int).max)
+            np.minimum.at(best, bid[sel], code[sel])
+            best = np.where(best == np.iinfo(int).max, -1, best)
+        elif rule == "majority":
+            u = np.unique(code[sel])
+            cnt = np.zeros((nb, u.size), int)
+            np.add.at(cnt, (bid[sel], np.searchsorted(u, code[sel])), 1)
+            best = np.where(cnt.sum(1) > 0, u[np.argmax(cnt, 1)], -1)
+        else:
+            raise ValueError(f"step '{self.name}': bin_rule lowest|majority")
+        self.bin_sky = np.array([to_cand.get(int(c), -1) for c in best])
+        self.bin_code = best
+        none = int((self.bin_sky < 0).sum())
+        log.info(f"Step '{self.name}': assigned skies ({rule}) -> " + ", ".join(
+            f"code {c}: {(best == c).sum()} bins" for c in np.unique(best[best >= 0]))
+            + (f"; {none} bins without a sky (will fail)" if none else ""))
 
     def link(self, plans):
         """Resolve frozen weights: column of each template in the referenced step's weights."""
@@ -442,6 +500,14 @@ def run_step(plan, gal_full, noise_full, valid_full, norm, prev, rng):
         sid = int(r["sky"]["id"])
         sky, _, labels = plan.sky_components(sid)
         sky_info = dict(id=sid, labels=labels)
+    elif mode == "assigned":
+        if plan.bin_sky is None or plan.bin_now is None:
+            raise RuntimeError("sky mode 'assigned' without a bin assignment")
+        sid = int(plan.bin_sky[plan.bin_now])
+        if sid < 0:
+            raise RuntimeError("no sky assigned to this bin")
+        sky = plan.sky_matrix[:, [sid]]
+        sky_info = dict(id=sid)
     else:
         sky = plan.sky_matrix
 
@@ -454,7 +520,7 @@ def run_step(plan, gal_full, noise_full, valid_full, norm, prev, rng):
     res = _collect(plan, pp, sky, sky_fixed, norm, gal_full.size)
     for k, d in zip(plan.dust_keys, pp.dust or []):
         res[k] = float(d["sol"][0])
-    if mode == "single":
+    if mode in ("single", "assigned"):
         w = np.zeros(plan.sky_matrix.shape[1])
         w[sky_info["id"]] = res["sky_weights"][0]
         res["sky_weights"] = w

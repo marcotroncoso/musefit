@@ -169,7 +169,7 @@ def write_step(run_dir, plan, results, spectra, cube, bins):
             nsky = len(plan.sky_labels)
             hl.append(fits.ImageHDU(stack("sky_weights", nsky), name="SKY_WEIGHTS"))
             cand = dict(LABEL=plan.sky_labels)
-            if plan.sky_mode in ("single", "combination"):
+            if plan.sky_mode in ("single", "combination", "assigned"):
                 cand["FILE"] = plan.sky_lib.files
             hl.append(fits.BinTableHDU(Table(cand), name="SKY_CANDIDATES"))
             if plan.sky_matrix_lin is not None:     # exact sky model on the cube channels

@@ -9,6 +9,9 @@ description = "Flexible, step-chained pPXF analysis of MUSE cubes (stars, gas, S
 requires-python = ">=3.10"
 dependencies = ["numpy", "scipy", "astropy", "matplotlib", "ppxf>=9", "vorbin", "pyyaml", "tqdm", "threadpoolctl"]
 
+[project.optional-dependencies]
+skycalc = ["skycalc_ipy"]     # ESO SkyCalc model sky (type: skycalc, musefit/skycalc_models.py)
+
 [project.scripts]
 musefit = "musefit.cli:main"
 

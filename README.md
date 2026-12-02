@@ -5,14 +5,15 @@ musefit is a pPXF pipeline for MUSE cubes in which you chain fits in any order. 
 ## Install and run
 
 ```bash
-ENV=/nexus/posix0/MIA-astro-env/eschinner/matroncoso/conda/my_envs/musefit
+pip install -e .                 # inside your conda env (numpy, scipy, astropy, ppxf, vorbin, ...)
+ENV=/path/to/your/conda/env
 $ENV/bin/musefit info examples/ngc4254_sky.yaml          # bins / templates / steps, no fitting
 nice -n 10 $ENV/bin/musefit run examples/ngc4254_sky.yaml [--ncpu 16] [--bins 0:50]
 $ENV/bin/musefit cubes runs/<name> kin --kinds sky,skysub,residual
 $ENV/bin/musefit gist runs/<name>                         # TardisPipeline/GIST-style files
 ```
 
-The machine is shared, so check `uptime` before choosing `run.ncpu`. Each worker uses `run.threads_per_worker` BLAS threads (default 1) and runs at `run.nice` (default 10).
+On a shared machine, check `uptime` before choosing `run.ncpu`. Each worker uses `run.threads_per_worker` BLAS threads (default 1) and runs at `run.nice` (default 10).
 
 ## Config (YAML)
 
@@ -23,7 +24,7 @@ The machine is shared, so check `uptime` before choosing `run.ncpu`. Each worker
 | `binning` | `voronoi \| from_file \| spaxel \| integrated`; `snr_window` (rest frame), `target_snr`, `min_snr`; `sky_for_snr` (a sky spectrum removed before the S/N is computed); `path`, `match`, `shift` for `from_file` (see below) |
 | `spectra` | `lam_range` (rest frame), `velscale`, `velscale_ratio` |
 | `masks` | `sky_lines`, `telluric` (observed frame; `default`, a file, or a list); `emission_halfwidth` |
-| `libraries` | name → `type: ssp \| ssp_npz \| gas \| sky` (or your own, see `templates/registry.py`) |
+| `libraries` | name → `type: ssp \| ssp_npz \| gas \| sky \| skycalc` (or your own, see `templates/registry.py`) |
 | `steps` | ordered list; see the docstring of `musefit/fit/step.py` |
 | `export` | `gist: {kin, emlines, sfh, reddening}`, `cubes: [{step, kinds}]` |
 
@@ -85,11 +86,73 @@ The candidate spectra go to pPXF's `sky=` input: they are not shifted or broaden
 |---|---|
 | `single` | Picks ONE candidate per bin. `selection: fast` first fits all candidates together, then solves the linear problem once per candidate. `selection: full` runs one pPXF fit per candidate. Outputs `SKY_ID`, `SKY_DCHI2` (Δχ² best → second best) and `SKY_CHI2` (every candidate). |
 | `combination` | Fits a non-negative combination of all candidates; outputs `SKY_WEIGHTS`. |
-| `components` | Uses SKY_CONTINUUM plus one template per SKY_LINES group, taken from `reference` (fixed) or from the sky chosen in `reference_from: <step>`. |
+| `components` | Uses SKY_CONTINUUM plus one template per SKY_LINES group (with `skycalc`: continuum components plus airglow-line bands), taken from `reference` (fixed) or from the sky chosen in `reference_from: <step>`. |
 | `pca` | Uses the mean sky plus/minus `ncomp` principal components of all candidates. |
+| `assigned` | The sky of each bin is GIVEN, not chosen: `map:` is a FITS file on the cube grid with an int image `SKY_CODE` (-1 = none) and a table `SKY_FILES` (CODE, FILE; each FILE one of the library's candidates). A bin takes the `lowest` code among its spaxels (default) or the `majority` one (`bin_rule:`). The sky gets a free scale. Bin steps only; per-spaxel steps use `sky: {from: <step>}`. |
 | `from` | Reuses the best-fit sky of an earlier step, either scaled (default) or subtracted (`fixed: true`). |
 
 Additive polynomials are degenerate with a smooth sky continuum. When fitting the sky, use `degree: -1` with `mdegree`.
+
+### Model sky: ESO SkyCalc (`type: skycalc`)
+
+Instead of the pipeline SKY_SPECTRUM files, the sky templates can be the ESO Cerro Paranal sky model (SkyCalc; Noll+2012, Jones+2013). Every sky mode above works with it. See `examples/ngc4254_skycalc.yaml`.
+
+1. **Make the models** with `musefit/skycalc_models.py`. It is standalone (numpy, astropy, `skycalc_ipy`), so it runs in any env that has `skycalc_ipy` (`pip install -e .[skycalc]`), and needs internet:
+   ```bash
+   /path/to/env-with-skycalc_ipy/bin/python musefit/skycalc_models.py --out MODEL_DIR \
+       [--grid msolflux=80,130,200 --grid pwv=1,5] [--set season=0] [--cache SKYCALC_CACHE] EXPOSURE.fits ...
+   ```
+   Each exposure header gives RA/Dec/MJD/IWV, and the ESO almanac gives the airmass, moon geometry and solar flux. `--set` overrides parameters and `--grid` adds variations. Files are `<exposure stem>[_<key><value>...].fits`: air wavelengths, 0.3125 Å steps, 1e-20 erg/s/cm²/Å per spaxel, every component (`moon`, `stars`, `zodiacal`, `airglow_lines`, `airglow_cont`, …) and the transmissions, **without** LSF (`SKYLSF='none'`). Models that are already convolved with an LSF can be read too.
+2. **Use them in the config:**
+   ```yaml
+   libraries:
+     skymodel:
+       type: skycalc
+       exposures: [cube]           # or globs of exposures; or files: [model globs]
+       model_dir: path/to/models
+       grid: {msolflux: [80, 130, 200]}
+       lsf_scale: [0.85, 0.9, 0.95, 1.0]
+   ```
+   If models are missing, musefit computes them when `skycalc_ipy` is importable. Otherwise it stops and prints the generator command.
+
+| key | what |
+|---|---|
+| `lsf`, `lsf_scale` | The LSF applied to the models (default: the run's `lsf`) and a factor on its FWHM. A list makes one candidate per factor (`_lsf0.9` suffix), so `mode: single` also picks the line width. The cube LSF (udf10) already contains the 1.25 Å resampling that musefit applies again, so 0.85–0.95 usually fits best. |
+| `undo_extinction`, `undo_telluric` | Default true. Divide the model by the continuum transmission (Rayleigh × aerosol × ozone) and by the molecular transmission in `telluric_bands`, as the flux calibration and telluric correction did to the sky in a calibrated cube. |
+| `line_bands`, `continuum` | `components` mode. The model is split into continuum templates (`split`: moon, stars+zodiacal, airglow continuum, thermal; or `total`) plus one template per airglow-line window: [NI]5200, [OI]5577, NaD, [OI]6300+6364, then OH bands. Each is scaled freely. |
+| `ao_raman`, `extra_lines` | `components` mode. Add the AO laser Raman lines (O₂ 6484.5, N₂ 6827.6 Å) or any other lines as free Gaussian templates. |
+| `smooth_continuum` | A running-median width in Å that removes the solar absorption lines from the continuum components. |
+
+Notes from the first test, a 40×40 crop of the NGC4254 P01 no-sky exposure (AO):
+- Over 4750–7000 Å the model sky fits almost as well as SKY_SPECTRUM (χ² 5.2–5.8 vs 4.5) and gives the same stellar V and σ within about 2 km/s.
+- Beyond about 7200 Å the OH residuals are much larger than with SKY_SPECTRUM and bias σ★ low.
+- With AO data, mask the Raman lines and the laser wing red of the notch filter (about 5950–6050 Å), which the model does not contain.
+
+### Pointing overlaps (`musefit/overlaps.py`)
+
+For pointing cubes on a common pixel grid (same CD matrix, whole-pixel offsets; no resampling is done):
+- finds every overlapping pair;
+- cuts the shared spaxels out of BOTH cubes as a clean rectangle, with `--edge` px trimmed from each footprint edge and around dead spaxels;
+- splits the rectangle into `--nbins` cells along its long side;
+- writes one bin map shared by both cubes (`binning: {method: from_file, path: <binmap>, match: pixel}`), plus padded copies for TardisPipeline (BINNING = 2).
+
+Pairs that are too narrow (`--min-width`) or have too few spaxels per cell (`--min-cell-spaxels`) are skipped and listed in the summary.
+
+```bash
+python -m musefit.overlaps FOLDER --out OUTDIR [--pattern '*DATACUBE_FINAL_P??.fits'] [--edge 3] [--nbins 8] \
+    [--min-width 4] [--min-cell-spaxels 20] [--prefix NAME] [--no-tardis] [--no-plots] [--overwrite]
+```
+
+From Python: `from musefit.overlaps import find_overlaps, extract_overlap, write_overlaps`.
+
+**Outputs:**
+- `overlaps_summary.ecsv`: pairs, rectangles, sizes and centres, plus the skipped pairs.
+- `overview.png`: the footprints, the rectangles and their cells.
+- One folder per pair, containing:
+  - the two cut cubes (DATA + STAT; the WCS is shifted and the source is recorded in the header);
+  - `<prefix>_overlap_<A>_<B>_binmap.fits`;
+  - a check plot;
+  - `tardis/` with the padded copies (unless `--no-tardis`).
 
 ## Outputs (`runs/<name>/`)
 
@@ -126,3 +189,9 @@ nice -n 10 $ENV/bin/python -m pytest tests -q
 ```
 
 The tests use synthetic cubes built from real E-MILES templates, a real NGC4254 SKY_SPECTRUM, and 24 other sky spectra as decoys.
+
+The data are found from `ROOT` at the top of `tests/synthetic.py`. Edit it to point at your own copies of:
+- the E-MILES `eMILES-noyoung` templates (`EMILES`);
+- MUSE `SKY_SPECTRUM_*` files: the true sky (`SKY_P01`) and the decoys (`SKY_DECOYS`).
+
+The sky-selection tests are skipped when no sky spectra are found. The other tests, such as the pointing-overlaps tests, build everything they need from scratch.
